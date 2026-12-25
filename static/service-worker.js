@@ -1,4 +1,4 @@
-const CACHE_VERSION = "v8-minimal";
+const CACHE_VERSION = "v10-push-test";
 const STATIC_CACHE = `gym-static-${CACHE_VERSION}`;
 const PAGE_CACHE_PREFIX = `gym-pages-${CACHE_VERSION}-user-`;
 const CHART_JS_URL =
@@ -11,6 +11,9 @@ const META_STORE = "meta";
 const USER_CONTEXT_KEY = "currentUserId";
 
 const STATIC_FILES = [
+  "/static/push-notifications.js",
+  "/static/rest-timer.css",
+  "/static/rest-timer.js",
   "/static/manifest.json",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png"
@@ -27,6 +30,24 @@ const QUEUEABLE_PATHS = [
 ];
 
 let syncInProgress = null;
+// This stage only accepts visible test messages, without any personal data.
+self.addEventListener("push", event => {
+  event.waitUntil(self.registration.showNotification("Gym – test oznámení", {
+    body: "Oznámení na tomto zařízení fungují.",
+    icon: "/static/icons/icon-192.png",
+    tag: "gym-push-test"
+  }));
+});
+
+self.addEventListener("notificationclick", event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: "window" });
+    const existing = windows.find(client => new URL(client.url).pathname === "/zadat");
+    if (existing) return existing.focus();
+    return self.clients.openWindow("/zadat");
+  })());
+});
 let cachePreparationInProgress = null;
 
 self.addEventListener("install", event => {

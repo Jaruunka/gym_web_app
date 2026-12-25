@@ -575,9 +575,10 @@
             submitButton.disabled = true;
 
             try {
+                const data = new FormData(form);
                 const response = await fetch(form.action || window.location.href, {
                     method: "POST",
-                    body: new FormData(form),
+                    body: data,
                     credentials: "same-origin",
                     headers: {
                         "X-Requested-With": "XMLHttpRequest"
@@ -585,19 +586,16 @@
                 });
 
                 const queued = response.headers.get("X-Gym-Queued") === "1";
-                if (queued) {
-                    showOfflineSaveConfirmation(
-                        "Uloženo offline. Po připojení se záznam automaticky odešle."
-                    );
-                    prepareNextEntry();
-                    return;
-                }
-
-                const result = await response.json();
+                const result = queued
+                    ? { ok: true, message: "Uloženo offline. Po připojení se záznam automaticky odešle." }
+                    : await response.json();
                 if (!response.ok || !result.ok) {
                     throw new Error(result.message || "Zápis se nepodařilo uložit.");
                 }
 
+                if (data.get("exercise") !== "Běh na pásu") {
+                    document.dispatchEvent(new Event("gym:set-saved"));
+                }
                 showOfflineSaveConfirmation(result.message || "Série byla uložena.");
                 prepareNextEntry(result.next_set ?? null);
             } catch (error) {

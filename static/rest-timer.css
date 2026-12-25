@@ -1,0 +1,73 @@
+#rest-timer {
+    position: sticky;
+    top: env(safe-area-inset-top, 0px);
+    z-index: 20;
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 430px;
+    margin: 0 auto 12px;
+    padding: 6px 10px 10px;
+    background: #f0f7ff;
+    border: 1px solid #cfe2ff;
+    border-radius: 10px;
+    color: #164881;
+    box-shadow: 0 2px 5px #0001;
+    font: 14px Arial, sans-serif;
+}
+#rest-timer.finished {
+    background: #e9f7ef;
+    color: #166534;
+    border-color: #86efac;
+}
+#rest-timer .rest-row, #rest-timer label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    min-height: 44px;
+}
+#rest-timer [role=timer] {
+    font: bold 24px Arial, sans-serif;
+    font-variant-numeric: tabular-nums;
+    margin-right: auto;
+}
+#rest-timer .rest-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1.25fr 1.25fr;
+    gap: 5px;
+}
+#rest-timer button {
+    width: auto;
+    padding: 0 3px;
+    margin: 0;
+    min-height: 44px;
+    border: 0;
+    border-radius: 6px;
+    background: #dcecff;
+    color: #074e9e;
+    font: bold 14px Arial, sans-serif;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+#rest-timer button[aria-controls] { background: transparent; }
+#rest-timer button[data-action=restart] { background: #0968cf; color: white; }
+#rest-timer button:disabled { opacity: .5; cursor: default; }
+#rest-timer button:active:enabled { filter: brightness(.9); }
+#rest-timer label { margin-top: 6px; font-size: 15px; }
+#rest-timer input[type=number] {
+    margin-left: auto;
+    width: 90px;
+    font-size: 16px;
+    padding: 8px;
+    border: 1px solid #aac9eb;
+    border-radius: 5px;
+}
+#rest-timer input[type=checkbox] { width: 22px; height: 22px; margin: 0; }
+#rest-timer .rest-push {
+    display: grid;
+    grid-template-columns: 1.4fr 1fr;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid #cfe2ff;
+}
+#rest-timer #push-status { grid-column: 1 / -1; line-height: 1.4; }

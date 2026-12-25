@@ -1,0 +1,25 @@
+<section id="rest-timer" data-user="{{ current_user.id }}" aria-label="Pauza mezi sériemi" hidden>
+  <div class="rest-row">
+    <strong role="status">Pauza</strong>
+    <span role="timer">02:00</span>
+    <button type="button" aria-expanded="false" aria-controls="rest-options">Nastavení</button>
+  </div>
+  <div class="rest-actions">
+    <button type="button" data-action="minus">−15 s</button>
+    <button type="button" data-action="plus">+15 s</button>
+    <button type="button" data-action="stop">Zastavit</button>
+    <button type="button" data-action="restart">Restart</button>
+  </div>
+  <div id="rest-options" hidden>
+    <label>Výchozí pauza (s)
+      <input type="number" inputmode="numeric" min="1" max="3600" required>
+    </label>
+    <label><input type="checkbox"> Spustit po uložení série</label>
+    <div class="rest-push" data-key="{{ config.get('PUSH_PUBLIC_KEY', '') }}">
+      <button type="button" id="push-enable" disabled>Povolit oznámení</button>
+      <button type="button" id="push-test" disabled>Odeslat test</button>
+      <span role="status" id="push-status">Oznámení zatím nejsou na serveru nastavená.</span>
+    </div>
+  </div>
+  <small hidden>Úložiště není dostupné. Časovač platí jen na této stránce.</small>
+</section>

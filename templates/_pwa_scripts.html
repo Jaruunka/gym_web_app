@@ -1,3 +1,8 @@
+{% if current_user.is_authenticated %}
+  {% include '_rest_timer.html' %}
+  <script src="{{ url_for('static', filename='rest-timer.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='push-notifications.js') }}"></script>
+{% endif %}
 <script>
   if ("serviceWorker" in navigator) {
     const sendGymWorkerMessage = (message) => {
@@ -49,7 +54,7 @@
             sendGymWorkerMessage({
               type: "SET_USER_CONTEXT",
               userId: {{ current_user.id | tojson }},
-              prepareOffline: false
+              prepareOffline: true
             });
           {% else %}
             sendGymWorkerMessage({

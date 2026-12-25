@@ -1,4 +1,9 @@
 import os
+import re
+import time
+import secrets
+from sqlalchemy.exc import IntegrityError
+from flask import session
 import math
 import hmac
 import json
@@ -30,9 +35,16 @@ SILOVE_CVIKY = [
 basedir = os.path.abspath(os.path.dirname(__file__))
 
 app = Flask(__name__, template_folder=os.path.join(basedir, "templates"))
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "super-secret-key")
-
 db_url = os.environ.get("DATABASE_URL")
+secret_key = os.environ.get("SECRET_KEY", "")
+on_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+uses_external_db = bool(db_url and not db_url.startswith("sqlite:"))
+if len(secret_key.strip()) < 32:
+    if on_render or uses_external_db:
+        raise RuntimeError("Set SECRET_KEY to a random value of at least 32 characters.")
+    # Local SQLite development only. Restarting invalidates local sessions.
+    secret_key = secrets.token_urlsafe(32)
+app.config["SECRET_KEY"] = secret_key
 
 if db_url:
     db_url = db_url.replace("postgres://", "postgresql://")
@@ -65,6 +77,16 @@ class User(db.Model, UserMixin):
 
     def check_password(self, password):
         return check_password_hash(self.password_hash, password)
+
+
+class PushSubscription(db.Model):
+    __tablename__ = "push_subscription"
+    id = db.Column(db.Integer, db.Identity(), primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    endpoint = db.Column(db.Text, unique=True, nullable=False)
+    p256dh = db.Column(db.Text, nullable=False)
+    auth = db.Column(db.Text, nullable=False)
+    last_test_at = db.Column(db.BigInteger)
 
 
 class Workout(db.Model):
@@ -113,26 +135,6 @@ login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = "login"
 
-
-@app.before_request
-def migrate_renamed_exercises():
-    """Jednorázově převede staré názvy cviků na jejich nové varianty."""
-    if app.config.get("EXERCISE_NAMES_MIGRATED"):
-        return
-
-    old_name = "Lat pull down"
-    new_name = "Lat pull down – široký úchop"
-
-    Workout.query.filter_by(exercise=old_name).update(
-        {Workout.exercise: new_name},
-        synchronize_session=False
-    )
-    FavoriteExercise.query.filter_by(exercise=old_name).update(
-        {FavoriteExercise.exercise: new_name},
-        synchronize_session=False
-    )
-    db.session.commit()
-    app.config["EXERCISE_NAMES_MIGRATED"] = True
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -483,6 +485,7 @@ def reset_password(token):
 @app.route("/logout")
 @login_required
 def logout():
+    session.pop("push_csrf", None)
     logout_user()
     flash("Odhlášeno!")
     return redirect(url_for("login"))
@@ -1182,6 +1185,95 @@ def edit_workout(workout_id):
         silove_cviky=ordered_exercises,
         favorite_exercises=favorite_exercises
     )
+
+push_url = os.environ.get("GYM_PUSH_URL", "")
+push_token = os.environ.get("GYM_PUSH_TOKEN", "")
+if (re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co/functions/v1/gym-push-test", push_url)
+        and len(push_token) >= 32 and len(os.environ.get("SECRET_KEY", "")) >= 32):
+    app.config["PUSH_PUBLIC_KEY"] = os.environ.get("VAPID_PUBLIC_KEY", "")
+
+
+@app.post("/api/push/csrf")
+@login_required
+def push_csrf():
+    if request.headers.get("X-Gym-Push") != "1":
+        return "", 403
+    token = session.setdefault("push_csrf", secrets.token_urlsafe(32))
+    return jsonify(token=token), 200, {"Cache-Control": "no-store"}
+
+
+@app.post("/api/push/subscribe")
+@app.post("/api/push/test")
+@login_required
+def register_push():
+    if not app.config.get("PUSH_PUBLIC_KEY"):
+        return "", 503
+    token = session.get("push_csrf")
+    supplied = request.headers.get("X-CSRF-Token", "")
+    if (not token or not supplied.isascii() or not hmac.compare_digest(token, supplied)
+            or request.headers.get("X-Gym-Push") != "1" or not request.is_json):
+        return "", 403
+    if not request.content_length or request.content_length > 4096:
+        return "", 413
+    data = request.get_json()
+    if not isinstance(data, dict) or not isinstance(data.get("keys"), dict):
+        return "", 400
+    endpoint = data.get("endpoint")
+    keys = data["keys"]
+    if not (isinstance(endpoint, str) and len(endpoint) <= 2048
+            and re.fullmatch(r"https://(?:web\.push\.apple\.com|fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com)/[!-~]+", endpoint)
+            and isinstance(keys.get("p256dh"), str)
+            and isinstance(keys.get("auth"), str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{87}", keys["p256dh"])
+            and re.fullmatch(r"[A-Za-z0-9_-]{22}", keys["auth"])):
+        return "", 400
+
+    testing = request.path == "/api/push/test"
+    user_id = current_user.id
+    if db.engine.dialect.name == "postgresql":
+        # Serialize requests for this account, even across Gunicorn processes.
+        db.session.execute(db.text("SELECT pg_advisory_xact_lock(7198, :uid)"), {"uid": user_id})
+    owned = PushSubscription.query.filter_by(user_id=user_id)
+    subscription = owned.filter_by(endpoint=endpoint).first()
+    if not testing:
+        if subscription is None:
+            if owned.count() >= 5:
+                return "", 409
+            db.session.add(PushSubscription(user_id=user_id, endpoint=endpoint,
+                                            auth=keys["auth"], p256dh=keys["p256dh"]))
+        else:
+            subscription.auth = keys["auth"]
+            subscription.p256dh = keys["p256dh"]
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return "", 409
+        return "", 204
+
+    if not subscription or subscription.auth != keys["auth"] or subscription.p256dh != keys["p256dh"]:
+        return "", 404
+    now = int(time.time())
+    if owned.filter(PushSubscription.last_test_at > now - 60).first():
+        return "", 429
+    # Reserve the slot before contacting the remote service, including failed attempts.
+    subscription.last_test_at = now
+    db.session.commit()
+
+    # Only the server can invoke the fixed test function. Never log the endpoint.
+    test_request = Request(push_url, data=json.dumps({"endpoint": endpoint, "keys": {
+        "auth": keys["auth"], "p256dh": keys["p256dh"]
+    }}).encode(),
+                           headers={"Content-Type": "application/json",
+                                    "X-Gym-Token": push_token})
+    try:
+        with urlopen(test_request, timeout=8) as response:
+            if response.status != 202:
+                return "", 502
+    except OSError:
+        return "", 502
+    return "", 202
+
 
 @app.route('/service-worker.js')
 def service_worker():

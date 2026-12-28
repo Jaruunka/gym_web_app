@@ -64,24 +64,27 @@
         render();
     }
 
-    function restart() {
-        state.end = Date.now() + state.seconds * 1000;
+    function restart(saved) {
+        state.end = saved?.end ?? Date.now() + state.seconds * 1000;
         save();
+        if (!saved) window.gymRest?.change("start", state.end);
     }
 
     function adjust(delta) {
         const now = Date.now();
         if (state.end <= now) return;
-        state.end = Math.max(now, state.end + delta);
+        state.end = Math.max(now, Math.min(now + 3600000, state.end + delta));
         save();
+        window.gymRest?.change("adjust", state.end);
     }
 
     action("minus").onclick = () => adjust(-15000);
     action("plus").onclick = () => adjust(15000);
-    action("restart").onclick = restart;
+    action("restart").onclick = () => restart();
     action("stop").onclick = () => {
         state.end = 0;
         save();
+        window.gymRest?.change("stop", 0);
     };
     toggle.onclick = () => {
         options.hidden = !options.hidden;
@@ -99,8 +102,16 @@
         state.auto = auto.checked;
         save();
     };
-    document.addEventListener("gym:set-saved", () => {
-        if (state.auto) restart();
+    document.addEventListener("gym:set-saved", event => {
+        if (!state.auto) return;
+        const saved = window.gymRest?.saved(event.detail, state.seconds);
+        if (saved !== false) restart(saved);
+    });
+    document.addEventListener("gym:rest-confirmed", event => {
+        if (state.end === event.detail.oldEnd) {
+            state.end = event.detail.end;
+            save();
+        }
     });
     window.addEventListener("storage", event => {
         if (event.key === key) restore();

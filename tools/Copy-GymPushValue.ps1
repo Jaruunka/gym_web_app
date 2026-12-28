@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('VAPID_PUBLIC_KEY','VAPID_PRIVATE_KEY','GYM_PUSH_TOKEN')]
+    [ValidateSet('VAPID_PUBLIC_KEY','VAPID_PRIVATE_KEY','GYM_PUSH_TOKEN','GYM_SCHEDULER_TOKEN')]
     [string]$Name,
     [guid]$CleanupId = [guid]::Empty
 )
@@ -12,14 +12,20 @@ if ($CleanupId -ne [guid]::Empty) {
 }
 Add-Type -AssemblyName System.Security
 Add-Type -AssemblyName System.Windows.Forms
-$path = Join-Path $env:LOCALAPPDATA 'GymWebAppSecrets\push.dpapi'
+$file = if ($Name -eq 'GYM_SCHEDULER_TOKEN') { 'scheduler.dpapi' } else { 'push.dpapi' }
+$path = Join-Path (Join-Path $env:LOCALAPPDATA 'GymWebAppSecrets') $file
 $bytes = [Security.Cryptography.ProtectedData]::Unprotect(
     [IO.File]::ReadAllBytes($path), $null, 'CurrentUser'
 )
 try {
-    $values = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+    try {
+        $values = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+    } catch { throw 'Invalid protected data' }
     $value = $values.$Name
     if (!$value) { throw 'Missing value' }
+    if ($Name -eq 'GYM_SCHEDULER_TOKEN' -and $value -cnotmatch '\A[A-Za-z0-9_-]{43}\z') {
+        throw 'Invalid scheduler token format'
+    }
     if ($CleanupId -ne [guid]::Empty) {
         # A fresh copy of the same key gets its own full timeout.
         if ([Windows.Forms.Clipboard]::ContainsData("GymPush-$CleanupId") -and

@@ -2,6 +2,7 @@ import os
 import re
 import time
 import secrets
+import uuid
 from sqlalchemy.exc import IntegrityError
 from flask import session
 import math
@@ -54,7 +55,8 @@ else:
     app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///" + os.path.join(basedir, "gym_2.db")
 
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-    "pool_pre_ping": True
+    "pool_pre_ping": True,
+    "hide_parameters": True,
 }
 
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
@@ -87,6 +89,32 @@ class PushSubscription(db.Model):
     p256dh = db.Column(db.Text, nullable=False)
     auth = db.Column(db.Text, nullable=False)
     last_test_at = db.Column(db.BigInteger)
+
+
+class WorkoutReceipt(db.Model):
+    """Keep replay identifiers independently of edits/deletion of a workout."""
+    __tablename__ = "gym_workout_receipt"
+    user_id = db.Column(db.Integer, primary_key=True)
+    command = db.Column(db.String(36), primary_key=True)
+
+
+class RestTimer(db.Model):
+    __tablename__ = "rest_timer"
+    subscription_id = db.Column(db.Integer, db.ForeignKey("push_subscription.id", ondelete="CASCADE"), primary_key=True)
+    binding = db.Column(db.String(36), unique=True, nullable=False)
+    revision = db.Column(db.BigInteger, nullable=False)
+    command = db.Column(db.String(36))
+    ends_ms = db.Column(db.BigInteger)
+    status = db.Column(db.String(12), nullable=False)
+    dispatch_id = db.Column(db.String(36), unique=True)
+    claimed_ms = db.Column(db.BigInteger)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    last_http = db.Column(db.Integer)
+    budget_hour = db.Column(db.BigInteger)
+    used = db.Column(db.Integer, nullable=False, default=0)
+
+
+app.config["REST_ENABLED"] = os.environ.get("GYM_REST_ENABLED") == "1"
 
 
 class Workout(db.Model):
@@ -485,6 +513,19 @@ def reset_password(token):
 @app.route("/logout")
 @login_required
 def logout():
+    if app.config["REST_ENABLED"] and session.get("rest_binding"):
+        try:
+            rest_lock()
+            timer = owned_timer(session["rest_binding"])
+            if timer:
+                # GET logout must not delete an existing push subscription.
+                timer.status, timer.dispatch_id, timer.ends_ms = "disabled", None, None
+                timer.binding = str(uuid.uuid4())
+                rest_sync()
+        except Exception:
+            db.session.rollback()
+            app.logger.warning("Rest logout cleanup unavailable")
+    session.pop("rest_binding", None)
     session.pop("push_csrf", None)
     logout_user()
     flash("Odhlášeno!")
@@ -567,6 +608,10 @@ def delete_custom_exercise(ce_id):
 @app.route("/zadat", methods=["GET", "POST"])
 @login_required
 def zadat():
+    uid = current_user.id
+    replay = request.headers.get("X-Gym-Replay")
+    if replay is not None and replay != str(uid):
+        return jsonify(ok=False), 403
     date_val = request.form.get("date") or request.args.get("date") or date.today().isoformat()
 
     if request.method == "POST":
@@ -665,12 +710,36 @@ def zadat():
             flash(str(error), "error")
             return redirect(url_for("zadat", date=date_val, exercise=exercise_val))
 
+        command = request.form.get("gym_command") if app.config["REST_ENABLED"] else None
+        if command:
+            if not valid_uuid(command) or request.form.get("gym_owner") != str(uid):
+                return jsonify(ok=False), 400
+            db.session.add(WorkoutReceipt(user_id=uid, command=command))
         db.session.add(novy_trenink)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            if command and db.session.get(WorkoutReceipt, (uid, command)):
+                return jsonify(ok=True, duplicate=True, message="Série už byla uložena.")
+            raise
 
         if is_ajax:
+            # The workout is durable before scheduling. A scheduling failure must
+            # never be reported as a failed workout or trigger another save.
+            timer_result = None
+            if command and not replay and next_set is not None and request.form.get("gym_rest"):
+                try:
+                    if valid_rest_csrf():
+                        payload = json.loads(request.form["gym_rest"])
+                        if payload.get("action") == "start" and payload.get("command") == command:
+                            timer_result = apply_rest(payload, uid)
+                except Exception:
+                    db.session.rollback()
+                    app.logger.warning("Rest scheduling unavailable")
             return jsonify({
                 "ok": True,
+                "timer": timer_result,
                 "message": message,
                 "next_set": next_set + 1 if next_set is not None else None,
             })
@@ -1186,6 +1255,136 @@ def edit_workout(workout_id):
         favorite_exercises=favorite_exercises
     )
 
+def valid_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def valid_rest_csrf():
+    token = session.get("push_csrf")
+    supplied = request.headers.get("X-CSRF-Token", "")
+    return bool(token and supplied and supplied.isascii()
+                and request.headers.get("X-Gym-Push") == "1"
+                and hmac.compare_digest(token, supplied))
+
+
+def rest_lock():
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(db.text("SET LOCAL lock_timeout = '2s'"))
+        db.session.execute(db.text("SELECT pg_advisory_xact_lock(7199, 1)"))
+
+
+def rest_sync():
+    db.session.flush()
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(db.text("SELECT gym_rest.sync_cron()"))
+    db.session.commit()
+
+
+def owned_timer(binding, uid=None):
+    return (RestTimer.query.join(PushSubscription)
+            .filter(RestTimer.binding == binding,
+                    PushSubscription.user_id == (current_user.id if uid is None else uid)).first())
+
+
+class InvalidTimer(Exception):
+    def __init__(self, status):
+        self.status = status
+
+
+def apply_rest(data, uid):
+    action = data.get("action")
+    binding = data.get("binding")
+    if not valid_uuid(binding) or binding != session.get("rest_binding"):
+        raise InvalidTimer(403)
+    rest_lock()
+    timer = owned_timer(binding, uid)
+    if not timer:
+        raise InvalidTimer(404)
+    now = time.time_ns() // 1_000_000
+    if action != "status":
+        rev, command = data.get("revision"), data.get("command")
+        if not valid_uuid(command) or type(rev) is not int or not 0 < rev < 2**53:
+            raise InvalidTimer(400)
+        if rev < timer.revision or (rev == timer.revision and command != timer.command):
+            raise InvalidTimer(409)
+        if rev > timer.revision:
+            if action not in ("start", "adjust", "stop", "disable"):
+                raise InvalidTimer(400)
+            timer.command, timer.revision = command, rev
+            timer.dispatch_id = timer.claimed_ms = timer.last_http = None
+            timer.attempts = 0
+            if timer.status == "disabled" and action != "disable":
+                raise InvalidTimer(403)
+            if action in ("stop", "disable"):
+                timer.ends_ms = None
+                timer.status = "disabled" if action == "disable" else "cancelled"
+            else:
+                delay = data.get("remaining_ms")
+                if type(delay) is not int or not 0 <= delay <= 3600000:
+                    raise InvalidTimer(400)
+                # Do not silently extend a manual pause during a slow connection.
+                # Inline starts have no target yet: they begin after the save.
+                end = data.get("end", 0)
+                if type(end) is not int or end < 0:
+                    raise InvalidTimer(400)
+                timer.ends_ms = min(now + delay, end) if end else now + delay
+                if timer.ends_ms <= now - 10000:
+                    timer.status = "expired"
+                else:
+                    timer.status = "pending"
+    result = dict(status=timer.status, revision=timer.revision, end=timer.ends_ms,
+                  server_ms=now, command=timer.command)
+    if action != "status":
+        rest_sync()
+    return result
+
+
+@app.post("/api/timer/<action>")
+@login_required
+def rest_api(action):
+    if not app.config["REST_ENABLED"] or not app.config.get("PUSH_PUBLIC_KEY"):
+        return "", 503
+    if not valid_rest_csrf() or not request.is_json:
+        return "", 403
+    if not request.content_length or request.content_length > 4096:
+        return "", 413
+    data = request.get_json()
+    if not isinstance(data, dict):
+        return "", 400
+    try:
+        if action == "enable":
+            rest_lock()
+            keys = data.get("keys")
+            if not isinstance(keys, dict) or not all(isinstance(v, str) for v in
+                    (data.get("endpoint"), keys.get("auth"), keys.get("p256dh"))):
+                raise InvalidTimer(400)
+            sub = PushSubscription.query.filter_by(user_id=current_user.id,
+                endpoint=data["endpoint"], auth=keys["auth"], p256dh=keys["p256dh"]).first()
+            if not sub:
+                raise InvalidTimer(404)
+            timer = db.session.get(RestTimer, sub.id)
+            if not timer:
+                timer = RestTimer(subscription_id=sub.id)
+                db.session.add(timer)
+            binding = str(uuid.uuid4())
+            timer.binding, timer.revision, timer.status = binding, 0, "cancelled"
+            timer.dispatch_id = timer.ends_ms = timer.command = None
+            rest_sync()
+            session["rest_binding"] = binding
+            return jsonify(binding=binding)
+        return jsonify(apply_rest({**data, "action": action}, current_user.id))
+    except InvalidTimer as error:
+        db.session.rollback()
+        return "", error.status
+    except Exception:
+        db.session.rollback()
+        app.logger.warning("Timer API unavailable")
+        return "", 503
+
+
 push_url = os.environ.get("GYM_PUSH_URL", "")
 push_token = os.environ.get("GYM_PUSH_TOKEN", "")
 if (re.fullmatch(r"https://[a-z0-9-]+\.supabase\.co/functions/v1/gym-push-test", push_url)
@@ -1199,10 +1398,11 @@ def push_csrf():
     if request.headers.get("X-Gym-Push") != "1":
         return "", 403
     token = session.setdefault("push_csrf", secrets.token_urlsafe(32))
-    return jsonify(token=token), 200, {"Cache-Control": "no-store"}
+    return jsonify(token=token, server_ms=time.time_ns() // 1_000_000), 200, {"Cache-Control": "no-store"}
 
 
 @app.post("/api/push/subscribe")
+@app.post("/api/push/unsubscribe")
 @app.post("/api/push/test")
 @login_required
 def register_push():
@@ -1233,15 +1433,36 @@ def register_push():
     if db.engine.dialect.name == "postgresql":
         # Serialize requests for this account, even across Gunicorn processes.
         db.session.execute(db.text("SELECT pg_advisory_xact_lock(7198, :uid)"), {"uid": user_id})
+    if not testing and app.config["REST_ENABLED"]:
+        rest_lock()
     owned = PushSubscription.query.filter_by(user_id=user_id)
     subscription = owned.filter_by(endpoint=endpoint).first()
+    if request.path == "/api/push/unsubscribe":
+        if not subscription or subscription.auth != keys["auth"] or subscription.p256dh != keys["p256dh"]:
+            return "", 404
+        if app.config["REST_ENABLED"]:
+            timer = db.session.get(RestTimer, subscription.id)
+            if timer and timer.binding == session.get("rest_binding"):
+                session.pop("rest_binding", None)
+            db.session.delete(subscription)
+            rest_sync()
+        else:
+            db.session.delete(subscription)
+            db.session.commit()
+        return "", 204
     if not testing:
         if subscription is None:
             if owned.count() >= 5:
                 return "", 409
             db.session.add(PushSubscription(user_id=user_id, endpoint=endpoint,
                                             auth=keys["auth"], p256dh=keys["p256dh"]))
-        else:
+        elif subscription.auth != keys["auth"] or subscription.p256dh != keys["p256dh"]:
+            if app.config["REST_ENABLED"]:
+                # Invalidate outstanding tickets before rotating the device keys.
+                timer = db.session.get(RestTimer, subscription.id)
+                if timer:
+                    timer.status, timer.dispatch_id = "disabled", None
+                    timer.binding = str(uuid.uuid4())
             subscription.auth = keys["auth"]
             subscription.p256dh = keys["p256dh"]
         try:

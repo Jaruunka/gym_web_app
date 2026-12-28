@@ -71,3 +71,10 @@
     border-top: 1px solid #cfe2ff;
 }
 #rest-timer #push-status { grid-column: 1 / -1; line-height: 1.4; }
+#rest-timer #push-remove { grid-column: 1 / -1; background: transparent; }
+#rest-timer #rest-notice:not([hidden]) {
+    display: block;
+    margin-top: 5px;
+    font-size: 13px;
+    line-height: 1.3;
+}

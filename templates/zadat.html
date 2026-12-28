@@ -576,13 +576,13 @@
 
             try {
                 const data = new FormData(form);
+                const headers = { "X-Requested-With": "XMLHttpRequest" };
+                const plan = window.gymRest?.prepare(data, headers);
                 const response = await fetch(form.action || window.location.href, {
                     method: "POST",
                     body: data,
                     credentials: "same-origin",
-                    headers: {
-                        "X-Requested-With": "XMLHttpRequest"
-                    }
+                    headers
                 });
 
                 const queued = response.headers.get("X-Gym-Queued") === "1";
@@ -593,8 +593,10 @@
                     throw new Error(result.message || "Zápis se nepodařilo uložit.");
                 }
 
-                if (data.get("exercise") !== "Běh na pásu") {
-                    document.dispatchEvent(new Event("gym:set-saved"));
+                if (!result.duplicate && data.get("exercise") !== "Běh na pásu") {
+                    document.dispatchEvent(new CustomEvent("gym:set-saved", {
+                        detail: { plan, timer: result.timer, queued }
+                    }));
                 }
                 showOfflineSaveConfirmation(result.message || "Série byla uložena.");
                 prepareNextEntry(result.next_set ?? null);

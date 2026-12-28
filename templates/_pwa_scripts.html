@@ -1,5 +1,8 @@
 {% if current_user.is_authenticated %}
   {% include '_rest_timer.html' %}
+  {% if config.get('REST_ENABLED') %}
+    <script src="{{ url_for('static', filename='rest-sync.js') }}"></script>
+  {% endif %}
   <script src="{{ url_for('static', filename='rest-timer.js') }}"></script>
   <script defer src="{{ url_for('static', filename='push-notifications.js') }}"></script>
 {% endif %}

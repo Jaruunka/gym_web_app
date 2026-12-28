@@ -1,4 +1,4 @@
-const CACHE_VERSION = "v10-push-test";
+const CACHE_VERSION = "v12-rest";
 const STATIC_CACHE = `gym-static-${CACHE_VERSION}`;
 const PAGE_CACHE_PREFIX = `gym-pages-${CACHE_VERSION}-user-`;
 const CHART_JS_URL =
@@ -11,6 +11,7 @@ const META_STORE = "meta";
 const USER_CONTEXT_KEY = "currentUserId";
 
 const STATIC_FILES = [
+  "/static/rest-sync.js",
   "/static/push-notifications.js",
   "/static/rest-timer.css",
   "/static/rest-timer.js",
@@ -30,12 +31,13 @@ const QUEUEABLE_PATHS = [
 ];
 
 let syncInProgress = null;
-// This stage only accepts visible test messages, without any personal data.
 self.addEventListener("push", event => {
-  event.waitUntil(self.registration.showNotification("Gym – test oznámení", {
-    body: "Oznámení na tomto zařízení fungují.",
+  let rest = false;
+  try { rest = event.data?.json()?.type === "rest"; } catch { /* legacy "test" payload */ }
+  event.waitUntil(self.registration.showNotification(rest ? "Pauza skončila!" : "Gym – test oznámení", {
+    body: rest ? "Je čas na další sérii." : "Oznámení na tomto zařízení fungují.",
     icon: "/static/icons/icon-192.png",
-    tag: "gym-push-test"
+    tag: rest ? "gym-rest" : "gym-push-test"
   }));
 });
 
@@ -53,8 +55,8 @@ let cachePreparationInProgress = null;
 self.addEventListener("install", event => {
   event.waitUntil(
     caches.open(STATIC_CACHE).then(cache =>
-      Promise.allSettled(
-        STATIC_FILES.map(url => cache.add(url))
+      Promise.all(
+        STATIC_FILES.map(url => cache.add(new Request(url, { cache: "reload" })))
       )
     )
   );
@@ -63,6 +65,9 @@ self.addEventListener("install", event => {
 
 self.addEventListener("activate", event => {
   event.waitUntil((async () => {
+    // Keep the worker usable if storage is temporarily unavailable.
+    // Replay also removes legacy tokens independently of this cleanup.
+    await clearQueuedCsrf().catch(() => undefined);
     const cacheNames = await caches.keys();
     await Promise.all(
       cacheNames
@@ -210,6 +215,8 @@ async function handleLogout(request) {
   try {
     const response = await fetch(request);
     if (response.ok || response.redirected) {
+      const userId = await getCurrentUserId();
+      await notifyClients({ type: "GYM_LOGOUT", userId: String(userId) });
       await clearCurrentUserContext();
     }
     return response;
@@ -458,6 +465,23 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
+async function clearQueuedCsrf() {
+  const db = await openDB();
+  await runTransaction(db, REQUEST_STORE, "readwrite", store => {
+    const scan = store.openCursor();
+    scan.onsuccess = () => {
+      const cursor = scan.result;
+      if (!cursor) return;
+      const item = cursor.value;
+      if (Array.isArray(item.headers)) {
+        const headers = item.headers.filter(([name]) => name.toLowerCase() !== "x-csrf-token");
+        if (headers.length !== item.headers.length) cursor.update({ ...item, headers });
+      }
+      cursor.continue();
+    };
+  });
+}
+
 async function queueRequest(request, userId) {
   const body = await request.clone().arrayBuffer();
   const headers = [];
@@ -468,8 +492,7 @@ async function queueRequest(request, userId) {
       [
         "content-type",
         "accept",
-        "x-requested-with",
-        "x-csrf-token"
+        "x-requested-with"
       ].includes(lowerName)
     ) {
       headers.push([name, value]);
@@ -520,9 +543,12 @@ async function performSync() {
 
   for (const item of matchingRequests) {
     try {
+      const headers = new Headers(item.headers);
+      headers.delete("X-CSRF-Token");
+      headers.set("X-Gym-Replay", String(userId));
       const response = await fetch(item.url, {
         method: item.method,
-        headers: new Headers(item.headers),
+        headers,
         body: item.body,
         credentials: "same-origin",
         redirect: "follow"
